@@ -2,8 +2,9 @@
 """CLI: PIT report -> mutant .java files.
 
 Thin front-end. All reconstruction logic lives in the `shared` package,
-shared with gen_dataset.py; this file adds bytecode-based occurrence
-resolution, CLI target selection, and .java emission.
+shared with gen_dataset.py; this file adds CLI target selection and .java
+emission. Occurrence resolution is the same positional counter gen_dataset.py
+uses, so both front-ends reconstruct a given mutation identically.
 """
 
 # Run from a bare clone without installing: put this folder on sys.path so
@@ -14,8 +15,6 @@ from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
 
 import os
-import re
-import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -42,99 +41,6 @@ Examples:
 """
 
 
-def family_for_desc(desc):
-    d = desc.strip()
-    m = re.match(r"Replaced (?:integer|long|float|double) (\w+) with", d)
-    if m:
-        return MATH_OPCODES.get(m.group(1))
-    if d == "Replaced Shift Left with Shift Right":        return {"ishl", "lshl"}
-    if d == "Replaced Shift Right with Shift Left":        return {"ishr", "lshr"}
-    if d == "Replaced Unsigned Shift Right with Shift Left": return {"iushr", "lushr"}
-    if d == "Replaced XOR with AND":                       return {"ixor", "lxor"}
-    if d == "Replaced bitwise AND with OR":                return {"iand", "land"}
-    if d == "Replaced bitwise OR with AND":                return {"ior", "lor"}
-    if d == "changed conditional boundary":                return COND_BOUNDARY_OPCODES
-    if d == "negated conditional":                         return COND_OPCODES
-    if d.startswith("removed conditional"):                return COND_OPCODES
-    if d == "removed negation":                            return {"ineg", "lneg", "fneg", "dneg"}
-    if d.startswith("Changed increment"):                  return {"iinc"}
-    if d.startswith("removed call to"):                    return INVOKE_OPCODES
-    if re.search(r"replaced .*return.*with", d, re.IGNORECASE): return RETURN_OPCODES
-    if "Changed switch default" in d:                      return {"tableswitch", "lookupswitch"}
-    return None
-
-
-def _parse_javap(text, simple_class_name):
-    methods = {}
-    lines = text.splitlines()
-    current = None
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("descriptor:") and i > 0:
-            sig = lines[i - 1].strip().rstrip(";").rstrip()
-            mm = re.search(r"([\w<>$]+)\s*\([^)]*\)\s*$", sig)
-            name = None
-            if mm:
-                name = mm.group(1)
-                if name == simple_class_name:
-                    name = "<init>"
-            elif "static" in sig and "{}" in sig:
-                name = "<clinit>"
-            if name:
-                desc = stripped[len("descriptor:"):].strip()
-                current = {"insns": [], "lnt": []}
-                methods[(name, desc)] = current
-            else:
-                current = None
-            continue
-        if current is None:
-            continue
-        cm = re.match(r"\s+(\d+):\s+(\w+)", line)
-        if cm:
-            current["insns"].append((int(cm.group(1)), cm.group(2).lower()))
-            continue
-        lm = re.match(r"\s+line\s+(\d+):\s+(\d+)\s*$", line)
-        if lm:
-            current["lnt"].append((int(lm.group(2)), int(lm.group(1))))
-    return methods
-
-
-def load_class_bytecode(class_file):
-    if not os.path.exists(class_file):
-        return {}
-    try:
-        out = subprocess.run(
-            ["javap", "-c", "-p", "-l", class_file],
-            capture_output=True, text=True, timeout=60,
-        )
-        text = out.stdout
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return {}
-    simple = os.path.splitext(os.path.basename(class_file))[0]
-    simple = simple.rsplit("$", 1)[-1]
-    return _parse_javap(text, simple)
-
-
-def resolve_occ_from_bytecode(methods_info, method, method_desc, index, line, desc):
-    info = methods_info.get((method, method_desc))
-    if not info or not info["insns"]:
-        return None
-    family = family_for_desc(desc)
-    if not family:
-        return None
-    lnt = sorted(info["lnt"])
-    matches_on_line = []
-    for off, mnem in info["insns"]:
-        if mnem not in family:
-            continue
-        if _line_for_offset(lnt, off) != line:
-            continue
-        matches_on_line.append(off)
-    if index not in matches_on_line:
-        return None
-    return matches_on_line.index(index)
-
-
 def iter_mutations(system_path):
     """Yield (index_no, info) for each valid mutation. Same order/filters as gen_dataset.py."""
     xml_path = os.path.join(system_path, "target", "pit-reports", "mutations.xml")
@@ -144,16 +50,6 @@ def iter_mutations(system_path):
         os.path.join(system_path, "target", "generated-sources", "jjtree"),
         os.path.join(system_path, "target", "generated-sources", "annotations"),
     ]
-    classes_root = os.path.join(system_path, "target", "classes")
-
-    bytecode_cache = {}
-
-    def get_bytecode(fqcn):
-        if fqcn in bytecode_cache:
-            return bytecode_cache[fqcn]
-        class_file = os.path.join(classes_root, fqcn.replace(".", os.sep) + ".class")
-        bytecode_cache[fqcn] = load_class_bytecode(class_file)
-        return bytecode_cache[fqcn]
 
     tree = ET.parse(xml_path)
     root = tree.getroot()
@@ -175,8 +71,6 @@ def iter_mutations(system_path):
             method_desc = mut.findtext("methodDescription", "")
             lineno = int(mut.findtext("lineNumber", "0"))
             desc = mut.findtext("description", "")
-            index_vals = [int(x.text) for x in mut.findall("indexes/index") if (x.text or "").lstrip("-").isdigit()]
-            bc_index = index_vals[0] if index_vals else None
 
             pkg = cls.rsplit(".", 1)[0] if "." in cls else ""
             rel_src = os.path.join(pkg.replace(".", "/"), src_file)
@@ -192,13 +86,23 @@ def iter_mutations(system_path):
                 source_cache[abs_path] = load_source(abs_path)
             lines, tokens, spans = source_cache[abs_path]
 
+            # Occurrence rank = positional count of same-family mutations in the
+            # order PIT emits them, which follows PIT's ASM instruction ordinal
+            # (== source order for straight-line multi-condition expressions).
+            # Identical to gen_dataset.py, deliberately: the two front-ends must
+            # reconstruct the same mutation the same way.
+            # NOTE: do NOT resolve occurrence via javap byte offsets. PIT's
+            # <index> is an ASM instruction-list ordinal (it counts labels and
+            # line-number markers, which javap never prints), not a byte offset.
+            # Comparing the two number spaces silently resolves the WRONG
+            # occurrence on coincidental numeric collisions -- on
+            # `(a + 1) * (b + a)` PIT index 5 is the first `+`, but 5 is also the
+            # byte offset of the second `iadd`. An earlier javap-based resolver
+            # lived here; it never actually ran (it parsed `descriptor:` lines
+            # that only `javap -v` emits), which is the only reason it never
+            # corrupted a dataset. See git history before removing this note.
             key = (src_file, method, method_desc, lineno, desc)
-            bc_occ = None
-            if bc_index is not None:
-                bc_occ = resolve_occ_from_bytecode(
-                    get_bytecode(cls), method, method_desc, bc_index, lineno, desc,
-                )
-            occ = bc_occ if bc_occ is not None else occ_counter[key]
+            occ = occ_counter[key]
             occ_counter[key] += 1
 
             if not (0 < lineno <= len(lines)):

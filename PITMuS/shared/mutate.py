@@ -2329,6 +2329,9 @@ def extract_test_files(test_str):
       class is read from the structured ``[class:...]`` segment, so parameterized
       display names never leak in.
     * **Legacy** ``testMethod(org.example.FooTest)`` form.
+    * **Plain** fully-qualified class names, e.g. ``org.example.FooTest``, which
+      PIT emits at class-level granularity. Checked last, so the two structured
+      encodings are never misread as one of these.
 
     Returns a ``|``-separated, sorted list of ``<TopLevelClass>.java`` names, or
     ``""`` when nothing resolves. Malformed class segments are dropped (not turned
@@ -2348,9 +2351,33 @@ def extract_test_files(test_str):
                 # Document$OutputSettings) as though they were test files.
                 continue
             m = re.search(r'\(([^)]+)\)', entry)
-        if not m:
-            continue
-        java_file = _test_class_to_java_file(m.group(1))
+        if m:
+            candidate = m.group(1)
+        else:
+            # Plain fully-qualified class name (class-level granularity), e.g.
+            # "com.example.FooTest" -- no [class:...] segment and no "(...)".
+            # Checked last so the two structured encodings still win.
+            candidate = entry.strip()
+            # A bare word like "testFoo" has no package, so it is not a
+            # resolvable class name; guessing would fabricate a file path.
+            if "." not in candidate:
+                continue
+            # The source file is named after the TOP-LEVEL class, so take the
+            # first capitalised segment and ignore everything after it: by Java
+            # convention package segments are lowercase and class names are not.
+            # Whatever follows the first capitalised segment is a nested class
+            # or a method, and neither has a file of its own --
+            #   com.example.FooTest.testBar    -> FooTest.java  (not testBar)
+            #   com.example.OuterTest.InnerTest -> OuterTest.java
+            # Taking the last segment instead would name a file that does not
+            # exist, which is worse than recording nothing. An all-lowercase
+            # name has no capitalised segment and is left alone.
+            segments = candidate.split(".")
+            for i, segment in enumerate(segments):
+                if segment[:1].isupper():
+                    candidate = ".".join(segments[:i + 1])
+                    break
+        java_file = _test_class_to_java_file(candidate)
         if java_file:
             files.add(java_file)
     return "|".join(sorted(files))
