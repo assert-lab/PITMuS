@@ -9,8 +9,9 @@
 </p>
 
 PIT (Pitest) mutates Java **bytecode** and never exports mutated *source*. PITMuS bridges that
-gap: it parses PIT's XML report, maps each mutation back to the exact source line (using both the
-report's bytecode `index` and `javap` disassembly for precision), applies the mutation, and emits
+gap: it parses PIT's XML report, maps each mutation back to the exact source line (ranking the
+report's bytecode `index` values to pick which occurrence on that line was hit, and reading `javap`
+disassembly for switch tables), applies the mutation, and emits
 either a **dataset of mutated methods** or **fully injected mutant `.java` files**.
 
 This repo has two layers:
@@ -76,8 +77,8 @@ copies of that logic, which drifted.
   The `PITMuS/` CLIs put their own folder on `sys.path` themselves, so they run straight from a
   clone with nothing installed. To `import shared` from elsewhere (a notebook, your own code),
   install it instead: `pip install -e .`
-- **A JDK on `PATH`** — the scripts call `javap` for bytecode-accurate targeting; the evaluation
-  notebook calls `javac`/`javap`.
+- **A JDK on `PATH`** — the scripts call `javap` to read switch tables (`parse_switch_tables`);
+  the evaluation notebook calls `javac`/`javap`.
 - **Maven** — to build subject projects and (optionally) resolve the compile classpath in eval3.
 - Each subject project must have a generated `target/pit-reports/mutations.xml` **and**, for the
   bytecode oracle, PIT's exported mutants under `target/pit-reports/export/` (see flags below).
@@ -196,7 +197,8 @@ pytest --runslow       # adds the full dataset replay, all 7 projects (~5 min)
 | `test_opcode_constants.py` | opcode-table invariants and the exported public API |
 | `test_gen_dataset_cli.py` | `main()`: CSV filenames, headers, column order, skip report, source resolution |
 | `test_test_provenance.py` | both PIT test-element dialects (singular/plural), precedence, the dropped-provenance warning |
-| `test_inject.py` | `main()`, javap parsing, occurrence resolution, `.java` emission, CLI targeting |
+| `test_inject.py` | `main()`, `.java` emission, CLI targeting |
+| `test_occurrence_resolution.py` | which occurrence on a line a PIT `<index>` selects; both front-ends must agree |
 | `test_eval_notebook.py` | the eval3 `javap` parser lifted out of the notebook: lambda/synthetic names, constructors |
 | `test_golden_dataset.py` | **replays every committed dataset** and diffs it row-by-row |
 

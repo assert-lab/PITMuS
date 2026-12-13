@@ -1,13 +1,14 @@
 """Unit tests for the inject.py CLI.
 
-inject.py is the second front-end over `shared/mutate.py`. It adds three things the
+inject.py is the second front-end over `shared/mutate.py`. It adds two things the
 dataset front-end does not have, and those are what is tested here:
 
-  * bytecode-based occurrence resolution (`_parse_javap` / `resolve_occ_from_bytecode`)
   * CLI target selection (`matches`, `parse_line_target`, `file_target_to_rel`)
   * .java emission (`inject_at`, `write_mutant`, `main`)
 
-No subprocess is spawned: the javap tests run against recorded output.
+Occurrence resolution is NOT one of them: inject.py uses the same positional
+counter as gen_dataset.py, and `test_occurrence_resolution.py` pins the two
+front-ends to the same answer.
 """
 
 import sys
@@ -19,177 +20,6 @@ from conftest import SIMPLE_JAVA, TOOL_DIR, simple_mutations
 sys.path.insert(0, str(TOOL_DIR))
 
 import inject  # noqa: E402
-
-
-# --------------------------------------------------------------- family_for_desc
-
-@pytest.mark.parametrize(
-    "desc, expected_member",
-    [
-        ("Replaced integer addition with subtraction", "iadd"),
-        ("Replaced long multiplication with division", "lmul"),
-        ("Replaced double division with multiplication", "ddiv"),
-        ("Replaced Shift Left with Shift Right", "ishl"),
-        ("Replaced Shift Right with Shift Left", "ishr"),
-        ("Replaced Unsigned Shift Right with Shift Left", "iushr"),
-        ("Replaced XOR with AND", "ixor"),
-        ("Replaced bitwise AND with OR", "iand"),
-        ("Replaced bitwise OR with AND", "ior"),
-        ("removed negation", "ineg"),
-        ("Changed increment from 1 to -1", "iinc"),
-        ("Changed switch default to be the first case", "tableswitch"),
-    ],
-)
-def test_family_for_desc_maps_description_to_opcodes(desc, expected_member):
-    family = inject.family_for_desc(desc)
-    assert family is not None, f"no opcode family for {desc!r}"
-    assert expected_member in family
-
-
-@pytest.mark.parametrize(
-    "desc",
-    [
-        "changed conditional boundary",
-        "negated conditional",
-        "removed conditional - replaced equality check with false",
-        "removed call to java/lang/String::trim",
-        "replaced int return with 0 for com/example/Foo::add",
-    ],
-)
-def test_family_for_desc_covers_non_math_mutators(desc):
-    assert inject.family_for_desc(desc)
-
-
-def test_family_for_desc_returns_none_for_unknown():
-    assert inject.family_for_desc("some mutator we have never seen") is None
-
-
-# ------------------------------------------------------------------- javap parse
-# Recorded `javap -c -p -l` output. Keeping it inline means the test needs no JDK
-# and cannot drift with the local javac version.
-
-JAVAP_ADD = """\
-Compiled from "Foo.java"
-public class com.example.Foo {
-  public com.example.Foo();
-    descriptor: ()V
-    Code:
-       0: aload_0
-       1: invokespecial #1
-       4: return
-    LineNumberTable:
-      line 3: 0
-
-  public int add(int, int);
-    descriptor: (II)I
-    Code:
-       0: iload_1
-       1: iload_2
-       2: iadd
-       3: iload_1
-       4: iload_2
-       5: iadd
-       6: ireturn
-    LineNumberTable:
-      line 6: 0
-      line 7: 3
-}
-"""
-
-
-def test_parse_javap_groups_instructions_by_method_and_descriptor():
-    methods = inject._parse_javap(JAVAP_ADD, "Foo")
-    assert ("add", "(II)I") in methods
-    assert ("<init>", "()V") in methods, "constructor should be keyed as <init>"
-
-    add = methods[("add", "(II)I")]
-    assert ("2", "iadd") not in add["insns"], "offsets must be ints, not strings"
-    assert (2, "iadd") in add["insns"]
-    assert (5, "iadd") in add["insns"]
-
-
-def test_parse_javap_reads_line_number_table_as_offset_to_line():
-    methods = inject._parse_javap(JAVAP_ADD, "Foo")
-    assert methods[("add", "(II)I")]["lnt"] == [(0, 6), (3, 7)]
-
-
-def test_parse_javap_ignores_text_before_any_method():
-    assert inject._parse_javap("random text\n  0: iadd\n", "Foo") == {}
-
-
-JAVAP_CLINIT = """\
-public class com.example.Foo {
-  static {};
-    descriptor: ()V
-    Code:
-       0: iconst_1
-       1: putstatic #2
-    LineNumberTable:
-      line 4: 0
-}
-"""
-
-
-def test_parse_javap_recognizes_a_static_initializer():
-    methods = inject._parse_javap(JAVAP_CLINIT, "Foo")
-    assert ("<clinit>", "()V") in methods
-    assert (0, "iconst_1") in methods[("<clinit>", "()V")]["insns"]
-
-
-def test_parse_javap_drops_instructions_under_an_unrecognized_descriptor():
-    """A `descriptor:` whose preceding line is not a method signature must reset
-    the current method, not silently attach its opcodes to the previous one."""
-    text = JAVAP_ADD + "  Constant pool:\n    descriptor: ()V\n       0: nop\n"
-    methods = inject._parse_javap(text, "Foo")
-    assert all("nop" not in [m for _, m in info["insns"]] for info in methods.values())
-
-
-def test_load_class_bytecode_returns_empty_for_missing_file(tmp_path):
-    assert inject.load_class_bytecode(str(tmp_path / "Nope.class")) == {}
-
-
-def test_load_class_bytecode_parses_javap_output(tmp_path, monkeypatch):
-    class_file = tmp_path / "Foo.class"
-    class_file.write_bytes(b"\xca\xfe\xba\xbe")
-    monkeypatch.setattr(
-        inject.subprocess, "run",
-        lambda *a, **k: type("R", (), {"stdout": JAVAP_ADD})(),
-    )
-    assert ("add", "(II)I") in inject.load_class_bytecode(str(class_file))
-
-
-def test_load_class_bytecode_survives_a_missing_javap(tmp_path, monkeypatch):
-    """javap is optional -- occurrence resolution falls back to positional counting."""
-    class_file = tmp_path / "Foo.class"
-    class_file.write_bytes(b"\xca\xfe\xba\xbe")
-
-    def boom(*a, **k):
-        raise FileNotFoundError("javap")
-
-    monkeypatch.setattr(inject.subprocess, "run", boom)
-    assert inject.load_class_bytecode(str(class_file)) == {}
-
-
-# ------------------------------------------------------- occurrence from bytecode
-
-def test_resolve_occ_ranks_matching_opcodes_on_the_same_line():
-    methods = inject._parse_javap(JAVAP_ADD, "Foo")
-    desc = "Replaced integer addition with subtraction"
-    # offsets 2 and 5 are both iadd, but only offset 2 maps to line 6
-    assert inject.resolve_occ_from_bytecode(methods, "add", "(II)I", 2, 6, desc) == 0
-    assert inject.resolve_occ_from_bytecode(methods, "add", "(II)I", 5, 7, desc) == 0
-
-
-def test_resolve_occ_returns_none_when_index_is_not_on_that_line():
-    methods = inject._parse_javap(JAVAP_ADD, "Foo")
-    desc = "Replaced integer addition with subtraction"
-    assert inject.resolve_occ_from_bytecode(methods, "add", "(II)I", 5, 6, desc) is None
-
-
-def test_resolve_occ_returns_none_for_unknown_method_or_description():
-    methods = inject._parse_javap(JAVAP_ADD, "Foo")
-    assert inject.resolve_occ_from_bytecode(methods, "nope", "()V", 0, 1, "x") is None
-    assert inject.resolve_occ_from_bytecode(methods, "add", "(II)I", 2, 6, "unknown") is None
 
 
 # -------------------------------------------------------------------- inject_at
